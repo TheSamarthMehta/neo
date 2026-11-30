@@ -36,6 +36,16 @@ import VdomHelper      from '../../../../src/vdom/Helper.mjs';
 test.describe('grid.View scroll repaint with a merged body update', () => {
     let grid, store;
 
+    /**
+     * No update waits for collection, flies or queues, and neither the grid nor its View or body holds one.
+     * The hooks wait for this instead of a fixed sleep, which can end before the update it waits for where timers
+     * fire late (Windows' default timer resolution is about 15.6 ms, against the `timeout(1)` hop every update takes).
+     * @returns {Boolean}
+     */
+    const vdomSettled = () => VDomUpdate.inFlightUpdateMap.size === 0 && VDomUpdate.awaitingCollectionSet.size === 0 &&
+        VDomUpdate.preUpdateMap.size === 0 && !VDomUpdate.postUpdateQueueMap.items?.length &&
+        [grid, grid.view, grid.body].every(component => !component.isVdomUpdating && !component.needsVdomUpdate);
+
     test.beforeEach(async () => {
         store = Neo.create(Store, {
             keyProperty: 'id',
@@ -66,11 +76,11 @@ test.describe('grid.View scroll repaint with a merged body update', () => {
 
         grid.body.set({availableHeight: 360, containerWidth: 600});
 
-        await grid.timeout(50)
+        await expect.poll(vdomSettled, {message: 'the first render settled'}).toBe(true)
     });
 
     test.afterEach(async () => {
-        await grid.timeout(50);
+        grid && await expect.poll(vdomSettled, {message: 'no update is in the air when the grid is destroyed'}).toBe(true);
         grid?.destroy();
         store?.destroy()
     });
@@ -79,6 +89,11 @@ test.describe('grid.View scroll repaint with a merged body update', () => {
         const {body, view}          = grid,
               originalUpdateBatch = VdomHelper.updateBatch,
               repaints            = [];
+
+        let firstRepaintDispatched = false,
+            releaseFirstRepaint;
+
+        const firstRepaintHeld = new Promise(resolve => releaseFirstRepaint = resolve);
 
         // Records each finite-depth View payload with whether the body was merged into it at collection
         view.getVdomUpdatePayload = function(ids, depth) {
@@ -89,22 +104,26 @@ test.describe('grid.View scroll repaint with a merged body update', () => {
             return Object.getPrototypeOf(this).getVdomUpdatePayload.call(this, ids, depth)
         };
 
-        // One worker round trip of latency, so the first repaint is still in the air when the body updates
+        // The race a worker round trip creates, driven by flight state instead of a 20 ms sleep: the first repaint
+        // is held at the worker until the body update and the second repaint have queued behind it, so the order
+        // this test describes holds however late timers fire.
         VdomHelper.updateBatch = async function(data) {
-            await new Promise(resolve => setTimeout(resolve, 20));
+            firstRepaintDispatched = true;
+            await firstRepaintHeld;
             return originalUpdateBatch.call(this, data)
         };
 
         try {
             view.syncBodies(400);
-            await grid.timeout(5);
+            await expect.poll(() => firstRepaintDispatched, {message: 'the first repaint reached the worker'}).toBe(true);
             expect(view.isVdomUpdating, 'the first repaint is in the air').toBe(true);
 
             // The hosted order: the body updates first and waits behind the View, then the second repaint queues
             body.addCls('merged-probe');
             view.syncBodies(800);
+            releaseFirstRepaint();
 
-            await grid.timeout(150);
+            await expect.poll(vdomSettled, {message: 'no repaint is left to carry the rows'}).toBe(true);
             expect(view.isVdomUpdating || view.needsVdomUpdate, 'no repaint is left to carry the rows').toBe(false);
             expect(repaints, 'the queued repaint was collected with the body merged into it').toContain(true);
 
@@ -116,6 +135,7 @@ test.describe('grid.View scroll repaint with a merged body update', () => {
             expect(withRecord.length, 'rows hold records, so the check below reads something').toBeGreaterThan(0);
             expect(stale, 'every repainted row reached the DOM').toEqual([])
         } finally {
+            releaseFirstRepaint();
             VdomHelper.updateBatch = originalUpdateBatch;
             delete view.getVdomUpdatePayload
         }
@@ -147,7 +167,11 @@ test.describe('grid.View scroll repaint with a merged body update', () => {
             expect(VDomUpdate.postUpdateQueueMap.get(body.id), 'View is not parked behind a body child update').toBeNull();
             expect(view.isVdomUpdating, 'View owns the single scroll flight').toBe(true);
 
-            await expect.poll(() => view.isVdomUpdating || view.needsVdomUpdate).toBe(false);
+            // Wait for this flight to land, not for a poll: the first frame lands long before onScrollEnd's 150 ms
+            // buffer, but under load a poll can look after the buffer and find its batch too (7 of 50 runs with
+            // 4 workers on dev). A promise callback parked before collection settles with this flight.
+            await new Promise((resolve, reject) => VDomUpdate.addPromiseCallback(view.id, resolve, reject));
+            expect(view.isVdomUpdating || view.needsVdomUpdate, 'the first frame left nothing queued').toBe(false);
 
             expect(batches, 'first scroll frame ships as a single View batch').toEqual([[view.id]]);
             expect(body.vnode.className).toContain('neo-is-scrolling');

@@ -21,10 +21,27 @@ import Button             from '../../../../src/button/Base.mjs';
 import DomApiVnodeCreator from '../../../../src/vdom/util/DomApiVnodeCreator.mjs';
 import GridContainer      from '../../../../src/grid/Container.mjs';
 import Store              from '../../../../src/data/Store.mjs';
+import VDomUpdate         from '../../../../src/manager/VDomUpdate.mjs';
 import VdomHelper         from '../../../../src/vdom/Helper.mjs';
 
 test.describe('Grid Teleportation & VDOM Deltas', () => {
     let grid, store;
+
+    /**
+     * No update waits for collection, flies or queues. The hooks and the tests wait for this instead of a fixed
+     * sleep, which can end before the update it waits for where timers fire late (Windows' default timer
+     * resolution is about 15.6 ms, against the `timeout(1)` hop every update takes).
+     * @returns {Boolean}
+     */
+    const vdomIdle = () => VDomUpdate.inFlightUpdateMap.size === 0 && VDomUpdate.awaitingCollectionSet.size === 0 &&
+        VDomUpdate.preUpdateMap.size === 0 && !VDomUpdate.postUpdateQueueMap.items?.length;
+
+    /**
+     * {@link vdomIdle}, and neither the grid nor its View or body holds an update.
+     * @returns {Boolean}
+     */
+    const vdomSettled = () => vdomIdle() &&
+        [grid, grid.view, grid.body].every(component => !component.isVdomUpdating && !component.needsVdomUpdate);
 
     test.beforeEach(async () => {
         // create a store with enough data to scroll
@@ -83,16 +100,16 @@ test.describe('Grid Teleportation & VDOM Deltas', () => {
             containerWidth : 600
         });
 
-        // Wait for potential async view creation
-        await grid.timeout(50);
+        // Wait for the view creation and the first render to settle
+        await expect.poll(vdomSettled, {message: 'the first render settled'}).toBe(true);
     });
 
     test.afterEach(async () => {
-        // Give pending promises a tick to settle or reject before we destroy
-        await new Promise(resolve => setTimeout(resolve, 50));
+        // Let pending updates settle or reject before we destroy, and the teardown's own settle after it
+        grid && await expect.poll(vdomSettled, {message: 'no update is in the air when the grid is destroyed'}).toBe(true);
         grid?.destroy();
         store?.destroy();
-        await new Promise(resolve => setTimeout(resolve, 50));
+        await expect.poll(vdomIdle, {message: 'the teardown left no update behind'}).toBe(true);
     });
 
     /**
@@ -140,11 +157,9 @@ test.describe('Grid Teleportation & VDOM Deltas', () => {
         const originalUpdateBatch = VdomHelper.updateBatch;
         const capturedDeltas = [];
 
-        // Mock updateBatch to be async and introduce latency
+        // Mock updateBatch to be async, like the worker round trip. The test waits for the update and for
+        // the grid to settle, not for a fixed latency, so nothing here depends on how fast timers fire.
         VdomHelper.updateBatch = async function(data) {
-            // Simulate Worker Roundtrip Latency (e.g. 20ms)
-            await new Promise(resolve => setTimeout(resolve, 20));
-
             const result = originalUpdateBatch.call(this, data);
             if (result.deltas && result.deltas.length > 0) {
                 capturedDeltas.push(...result.deltas);
@@ -171,8 +186,8 @@ test.describe('Grid Teleportation & VDOM Deltas', () => {
         // Wait for the update to complete
         await updatePromise;
 
-        // Allow time for child component updates (Button VNode sync) to settle
-        await grid.timeout(50);
+        // Wait for child component updates (Button VNode sync) to settle
+        await expect.poll(vdomSettled, {message: 'child component updates settled'}).toBe(true);
 
         // Restore VdomHelper
         VdomHelper.updateBatch = originalUpdateBatch;
@@ -268,11 +283,9 @@ test.describe('Grid Teleportation & VDOM Deltas', () => {
         const originalUpdateBatch = VdomHelper.updateBatch;
         const capturedDeltas = [];
 
-            // Mock updateBatch to be async and introduce latency
+            // Mock updateBatch to be async, like the worker round trip. The race below needs no latency:
+            // both scrolls arrive synchronously while an update is in the air (see the assertion after them).
             VdomHelper.updateBatch = async function(data) {
-                // Simulate Worker Roundtrip Latency (e.g. 20ms)
-                await new Promise(resolve => setTimeout(resolve, 20));
-
                 const result = originalUpdateBatch.call(this, data);
                 if (result.deltas && result.deltas.length > 0) {
                     capturedDeltas.push(...result.deltas);
@@ -302,11 +315,16 @@ test.describe('Grid Teleportation & VDOM Deltas', () => {
 
             grid.view.syncBodies(scrollAmount + 40);
 
-            // Wait for the updates to complete (handles the 20ms latency)
+            // The race: setting bufferRowRange put a body update in the air, so both scrolls reach a View that
+            // has to wait behind it. A fixed latency only stretched that flight; these check it is there.
+            expect(VDomUpdate.inFlightUpdateMap.size, 'an update is in the air when the scrolls arrive').toBeGreaterThan(0);
+            expect(grid.view.needsVdomUpdate, 'both scrolls wait for it in one queued View update').toBe(true);
+
+            // Wait for the updates to complete
             await updatePromise;
 
-            // Allow time for child component updates to settle
-            await grid.timeout(50);
+            // Wait for child component updates to settle
+            await expect.poll(vdomSettled, {message: 'child component updates settled'}).toBe(true);
 
             // Restore VdomHelper
             VdomHelper.updateBatch = originalUpdateBatch;

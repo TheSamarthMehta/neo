@@ -30,6 +30,7 @@ import * as core       from '../../../../src/core/_export.mjs';
 import InstanceManager from '../../../../src/manager/Instance.mjs';
 import GridContainer   from '../../../../src/grid/Container.mjs';
 import Store           from '../../../../src/data/Store.mjs';
+import VDomUpdate      from '../../../../src/manager/VDomUpdate.mjs';
 import                      '../../../../src/vdom/Helper.mjs';
 import                      '../../../../src/vdom/util/DomApiVnodeCreator.mjs';
 
@@ -71,6 +72,16 @@ test.describe('Grid row pool growth', () => {
         body.availableHeight = availableHeight;
         await expect.poll(() => body.items.length).toBe(body.availableRows + 2 * body.bufferRowRange)
     };
+
+    /**
+     * No update waits for collection, flies or queues, and neither the grid nor its View or body holds one.
+     * The hooks wait for this instead of a fixed sleep, which can end before the update it waits for where timers
+     * fire late (Windows' default timer resolution is about 15.6 ms, against the `timeout(1)` hop every update takes).
+     * @returns {Boolean}
+     */
+    const vdomSettled = () => VDomUpdate.inFlightUpdateMap.size === 0 && VDomUpdate.awaitingCollectionSet.size === 0 &&
+        VDomUpdate.preUpdateMap.size === 0 && !VDomUpdate.postUpdateQueueMap.items?.length &&
+        [grid, grid.view, grid.body].every(component => !component.isVdomUpdating && !component.needsVdomUpdate);
 
     /**
      * Every registered row sits in the pool slot its id names, and the pool holds nothing else.
@@ -117,13 +128,13 @@ test.describe('Grid row pool growth', () => {
         grid.body.columnPositions.add([{dataField: 'id', width: 60, x: 0}, {dataField: 'name', width: 200, x: 60}]);
         grid.body.set({availableHeight: 360, containerWidth: 400});
 
-        await grid.timeout(50)
+        await expect.poll(vdomSettled, {message: 'the first render settled'}).toBe(true)
     });
 
     test.afterEach(async () => {
         Neo.logError = logError;
 
-        await grid.timeout(20);
+        grid && await expect.poll(vdomSettled, {message: 'no update is in the air when the grid is destroyed'}).toBe(true);
         grid?.destroy();
         store?.destroy()
     });
